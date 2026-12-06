@@ -106,7 +106,10 @@ class VectorWriter:
             models.PointStruct(
                 id=point_id(name, movie_id, fragment.offset_sec, fragment.source, fragment.chunk),
                 vector=fragment.vector,
-                payload=point_payload(name, movie_id, fragment.offset_sec, fragment.source, fragment.chunk),
+                payload={
+                    **point_payload(name, movie_id, fragment.offset_sec, fragment.source, fragment.chunk),
+                    **({"text": fragment.text} if name == "text" and fragment.text is not None else {}),
+                },
             )
             for fragment in fragments
         ]

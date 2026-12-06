@@ -16,6 +16,7 @@ from dejaview_ml.embeddings import AudioQuery, Encoders
 from dejaview_ml.errors import MlError
 from dejaview_ml.media import LIMITS, MEDIA_TYPES, parse_text_query
 from dejaview_ml.query import strip_framing
+from dejaview_ml.reranking import TextReranker
 from dejaview_ml.storage import SchemaMismatch, VectorStore
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ def create_app(
     settings: Settings | None = None,
     encoders: Encoders | None = None,
     store: VectorStore | None = None,
+    reranker: TextReranker | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
 
@@ -96,6 +98,11 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.encoders = encoders or Encoders(settings)
         app.state.store = store or VectorStore(settings)
+        app.state.reranker = (
+            (reranker or TextReranker(settings))
+            if settings.text_rerank_enabled and settings.text_enabled
+            else None
+        )
         app.state.capacity = Capacity(
             settings.inference_slots,
             settings.inference_queue_limit,
@@ -125,6 +132,16 @@ def create_app(
                         except Exception:
                             app.state.encoders.states[modality] = "failed"
                             logger.exception("model loading failed modality=%s", modality)
+                    if (
+                        modality == "text"
+                        and app.state.reranker is not None
+                        and app.state.encoders.states["text"] == "ready"
+                    ):
+                        try:
+                            await asyncio.to_thread(app.state.reranker.load)
+                        except Exception:
+                            app.state.reranker.state = "failed"
+                            logger.exception("text reranker loading failed")
 
             task = asyncio.create_task(load_models())
             yield
@@ -166,10 +183,17 @@ def create_app(
             },
         )
 
+    def text_state():
+        state = app.state.encoders.states["text"]
+        if state == "ready" and app.state.reranker is not None:
+            return app.state.reranker.state
+        return state
+
     @app.get("/health")
     async def health():
         qdrant_ok = await app.state.store.healthy()
         states = dict(app.state.encoders.states)
+        states["text"] = text_state()
         ready = qdrant_ok and all(state in {"ready", "disabled"} for state in states.values())
         return JSONResponse(
             status_code=200 if ready else 503,
@@ -182,7 +206,7 @@ def create_app(
 
     async def search(request: Request, modality: str):
         arrived = time.monotonic()
-        state = app.state.encoders.states[modality]
+        state = text_state() if modality == "text" else app.state.encoders.states[modality]
         if state != "ready":
             raise MlError(503, "NOT_READY", f"model {modality} is {state}")
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -201,7 +225,15 @@ def create_app(
         if modality == "text":
             query = strip_framing(query)
             vectors = await capacity.run("text", budget, encoders.encode_text, query)
-            return {"movie_ids": await app.state.store.search_text(vectors[0], query)}
+            if app.state.reranker is None:
+                return {"movie_ids": await app.state.store.search_text(vectors[0], query)}
+            points, quoted = await app.state.store.text_rerank_candidates(vectors[0], query)
+            if quoted is not None:
+                return {"movie_ids": quoted}
+            ranking = await capacity.run(
+                "text_rerank", budget, app.state.reranker.rank, query, points
+            )
+            return {"movie_ids": ranking}
         decoded = await capacity.run(
             DECODING, budget, encoders.decode_query, modality, data, content_type
         )
