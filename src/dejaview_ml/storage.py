@@ -1,9 +1,12 @@
+import asyncio
 import re
 from collections import defaultdict
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
 
+import httpx
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
 
 from dejaview_ml.config import COLLECTIONS, DIMENSIONS, SPEECH_COLLECTION, Settings
 from dejaview_ml.embeddings import AudioQuery
@@ -293,11 +296,16 @@ class VectorStore:
             grpc_port=settings.qdrant_grpc_port,
             prefer_grpc=settings.qdrant_prefer_grpc,
             timeout=settings.qdrant_timeout_seconds,
+            limits=httpx.Limits(keepalive_expiry=2.0),
         )
 
     async def ensure_collections(self) -> None:
         for name, size in COLLECTIONS.items():
             if not await self.client.collection_exists(name):
+                if not self.settings.qdrant_manage_collections:
+                    raise SchemaMismatch(
+                        f"{name}: collection missing; automatic creation is disabled"
+                    )
                 await self.client.create_collection(
                     name,
                     vectors_config=models.VectorParams(size=size, distance=models.Distance.COSINE),
@@ -314,6 +322,10 @@ class VectorStore:
             if index is not None and index.data_type != models.PayloadSchemaType.INTEGER:
                 raise SchemaMismatch(f"{name}: movie_id payload index must be integer")
             if index is None:
+                if not self.settings.qdrant_manage_collections:
+                    raise SchemaMismatch(
+                        f"{name}: movie_id index missing; automatic creation is disabled"
+                    )
                 await self.client.create_payload_index(
                     name,
                     "movie_id",
@@ -374,6 +386,47 @@ class VectorStore:
         lines = await self._query(SPEECH_COLLECTION, vector, SPEECH_CANDIDATES)
         return text_ranking(text, quote_scores(lines, query, gate, SPEECH_CANDIDATES))[:TEXT_LIMIT]
 
+    async def text_rerank_candidates(
+        self, vector: list[float], query: str
+    ) -> tuple[list[models.ScoredPoint], list[int] | None]:
+        """Keep the existing confident-quote route; otherwise rerank diverse film passages."""
+        try:
+            result = await self._read(
+                lambda: self.client.query_points_groups(
+                    collection_name="text",
+                    query=vector,
+                    group_by="movie_id",
+                    limit=max(self.settings.top_k, self.settings.text_rerank_candidates),
+                    group_size=self.settings.text_rerank_fragments,
+                    score_threshold=self.settings.threshold("text"),
+                    with_payload=True,
+                    with_vectors=self.settings.text_rerank_documents_path is not None,
+                )
+            )
+        except Exception as exc:
+            raise MlError(503, "QDRANT_UNAVAILABLE", "Qdrant search failed") from exc
+        best = [group.hits[0] for group in result.groups if group.hits][: self.settings.top_k]
+        text = {}
+        for point in best:
+            mid = (point.payload or {}).get("movie_id")
+            if type(mid) is not int:
+                raise RuntimeError("Qdrant point has invalid movie_id")
+            text[mid] = max(text.get(mid, point.score), point.score)
+        gate = max(text.values(), default=-1.0)
+        threshold = self.settings.threshold("text")
+        if threshold is not None:
+            gate = max(gate, threshold)
+        lines = await self._query(SPEECH_COLLECTION, vector, SPEECH_CANDIDATES)
+        quoted = quote_scores(lines, query, gate, SPEECH_CANDIDATES)
+        if quoted:
+            return [], text_ranking(text, quoted)[:TEXT_LIMIT]
+        points = [
+            hit
+            for group in result.groups[: self.settings.text_rerank_candidates]
+            for hit in group.hits
+        ]
+        return points, None
+
     async def search_audio(self, query: AudioQuery) -> list[int]:
         """CLAP and dialogue scores added per film, see audio_ranking."""
         windows = [
@@ -396,13 +449,15 @@ class VectorStore:
         # Dialogue lines have no similarity threshold: speech_scores filters them by shared words.
         threshold = self.settings.threshold(modality) if modality in DIMENSIONS else None
         try:
-            result = await self.client.query_points(
-                collection_name=modality,
-                query=vector,
-                limit=limit,
-                score_threshold=threshold,
-                with_payload=True,
-                with_vectors=False,
+            result = await self._read(
+                lambda: self.client.query_points(
+                    collection_name=modality,
+                    query=vector,
+                    limit=limit,
+                    score_threshold=threshold,
+                    with_payload=True,
+                    with_vectors=False,
+                )
             )
         except Exception as exc:
             raise MlError(503, "QDRANT_UNAVAILABLE", "Qdrant search failed") from exc
@@ -414,19 +469,33 @@ class VectorStore:
         """The best point of each of the `limit` nearest films. A film has many text points (plot
         chunks): plain nearest points could all be one film's and leave fewer films than asked."""
         try:
-            result = await self.client.query_points_groups(
-                collection_name=modality,
-                query=vector,
-                group_by="movie_id",
-                limit=limit,
-                group_size=1,
-                score_threshold=self.settings.threshold(modality),
-                with_payload=True,
-                with_vectors=False,
+            result = await self._read(
+                lambda: self.client.query_points_groups(
+                    collection_name=modality,
+                    query=vector,
+                    group_by="movie_id",
+                    limit=limit,
+                    group_size=1,
+                    score_threshold=self.settings.threshold(modality),
+                    with_payload=True,
+                    with_vectors=False,
+                )
             )
         except Exception as exc:
             raise MlError(503, "QDRANT_UNAVAILABLE", "Qdrant search failed") from exc
         return [group.hits[0] for group in result.groups if group.hits]
+
+    @staticmethod
+    async def _read(request):
+        """One reconnect after a dropped HTTP read. Never retry auth/schema errors or timeouts."""
+        for attempt in range(2):
+            try:
+                return await request()
+            except (ResponseHandlingException, httpx.TransportError) as error:
+                source = error.source if isinstance(error, ResponseHandlingException) else error
+                if attempt or not isinstance(source, (httpx.RemoteProtocolError, httpx.ReadError)):
+                    raise
+                await asyncio.sleep(0.05)
 
     async def close(self) -> None:
         await self.client.close()

@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     qdrant_prefer_grpc: bool = True
     qdrant_timeout_seconds: int = Field(default=2, ge=1)
     qdrant_api_key: SecretStr | None = None
+    # Disable collection/index creation when connecting a test service to production Qdrant.
+    qdrant_manage_collections: bool = True
+    text_rerank_enabled: bool = False
+    text_rerank_revision: str = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
+    text_rerank_candidates: int = Field(default=40, ge=10, le=100)
+    text_rerank_fragments: int = Field(default=2, ge=1, le=3)
+    text_rerank_batch_size: int = Field(default=8, ge=1, le=32)
+    text_rerank_documents_path: Path | None = None
     cache_dir: Path = Path(".cache/huggingface")
     local_files_only: bool = False
     device: Literal["auto", "cpu", "cuda", "mps"] = "auto"

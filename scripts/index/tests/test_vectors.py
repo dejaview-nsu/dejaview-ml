@@ -324,3 +324,14 @@ def test_plot_survives_reindexing_the_movie_and_its_card(client):
 def test_replace_plot_takes_plot_fragments_only(client):
     with pytest.raises(ValueError):
         VectorWriter(client, "memory").replace_plot(120, fragments(1)["text"])
+
+
+def test_text_passages_are_stored_without_changing_vector_ids(client):
+    writer = VectorWriter(client, "memory")
+    fragment = Fragment(None, [1.0] + [0.0] * 767, "overview", text="original overview")
+    writer.update_text(603, [fragment])
+    (point,) = movie_points(client, "text", 603)
+    assert point.payload["text"] == "original overview"
+    assert point.id == str(uuid5(NAMESPACE_URL, "dejaview:text:603"))
+    writer.replace_plot(603, [Fragment(None, [1.0] + [0.0] * 767, "plot", 0, text="scene")])
+    assert {p.payload["text"] for p in movie_points(client, "text", 603)} == {"original overview", "scene"}

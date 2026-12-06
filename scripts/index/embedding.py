@@ -26,6 +26,7 @@ class Fragment:
     vector: list[float]
     source: str | None = None
     chunk: int | None = None
+    text: str | None = None
 
 
 def embed_text(encoders: Encoders, movie: Movie) -> list[Fragment]:
@@ -33,17 +34,19 @@ def embed_text(encoders: Encoders, movie: Movie) -> list[Fragment]:
     Точки нет, если её поле пустое."""
     fragments = []
     if movie.overview:
-        fragments.append(Fragment(None, encoders.encode_text(movie.overview, passage=True)[0], "overview"))
+        fragments.append(
+            Fragment(None, encoders.encode_text(movie.overview, passage=True)[0], "overview", text=movie.overview)
+        )
     metadata = metadata_passage(movie)
     if metadata:
-        fragments.append(Fragment(None, encoders.encode_text(metadata, passage=True)[0], "metadata"))
+        fragments.append(Fragment(None, encoders.encode_text(metadata, passage=True)[0], "metadata", text=metadata))
     return fragments
 
 
 def embed_plot(encoders: Encoders, chunks: list[str]) -> list[Fragment]:
     """Точки text с source=plot: куски сюжета из Википедии по порядку."""
     return [
-        Fragment(None, encoders.encode_text(chunk, passage=True)[0], "plot", number)
+        Fragment(None, encoders.encode_text(chunk, passage=True)[0], "plot", number, text=chunk)
         for number, chunk in enumerate(chunks)
     ]
 
